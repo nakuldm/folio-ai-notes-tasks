@@ -17,8 +17,18 @@ command -v npm >/dev/null 2>&1 || {
 bash "$project_root/scripts/configure-env.sh"
 
 if [[ ! -d node_modules/concurrently ]]; then
-    printf '%s\n' '[SETUP] Installing Folio dependencies...'
-    npm run install:all
+    printf '%s\n' '[SETUP] Installing root dependencies...'
+    npm install
+fi
+
+if [[ ! -d server/node_modules/better-sqlite3 ]]; then
+    printf '%s\n' '[SETUP] Installing server dependencies...'
+    npm --prefix server install
+fi
+
+if [[ ! -d client/node_modules/vite ]]; then
+    printf '%s\n' '[SETUP] Installing client dependencies...'
+    npm --prefix client install
 fi
 
 if command -v xdg-open >/dev/null 2>&1; then

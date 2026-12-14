@@ -1,6 +1,6 @@
 {
   "name": "folio-ai-notes-tasks",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "private": true,
   "description": "Apple-inspired AI-powered notes and task management application powered by FreeLLMAPI",
   "scripts": {

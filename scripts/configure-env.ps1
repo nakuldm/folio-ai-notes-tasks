@@ -2,6 +2,16 @@
 param()
 
 $ErrorActionPreference = 'Stop'
+
+trap {
+    [Console]::Error.WriteLine("[ERROR] $($_.Exception.Message)")
+    exit 1
+}
+
+if (-not (Get-Command node -ErrorAction SilentlyContinue)) {
+    throw 'Node.js is not installed or is not available on PATH.'
+}
+
 $projectRoot = Split-Path -Parent $PSScriptRoot
 $envPath = Join-Path $projectRoot '.env'
 
@@ -33,42 +43,119 @@ function Get-EnvValue {
     return $value
 }
 
+function Test-UsableApiKey {
+    param([AllowNull()][string]$Value)
+
+    return (
+        -not [string]::IsNullOrWhiteSpace($Value) -and
+        $Value -notmatch '(?i)(your-universal-key|your-key|placeholder|example)'
+    )
+}
+
+function Test-SafeBaseUrl {
+    param([AllowNull()][string]$Value)
+
+    if ([string]::IsNullOrWhiteSpace($Value)) {
+        return $false
+    }
+
+    $previousValue = [Environment]::GetEnvironmentVariable(
+        'FOLIO_BASE_URL_TO_VALIDATE',
+        'Process'
+    )
+    $nativePreferenceExists = Test-Path Variable:PSNativeCommandUseErrorActionPreference
+    if ($nativePreferenceExists) {
+        $nativePreference = $PSNativeCommandUseErrorActionPreference
+        $PSNativeCommandUseErrorActionPreference = $false
+    }
+
+    try {
+        [Environment]::SetEnvironmentVariable(
+            'FOLIO_BASE_URL_TO_VALIDATE',
+            $Value.Trim(),
+            'Process'
+        )
+        & node (Join-Path $projectRoot 'scripts/validate-base-url.mjs') 2>$null | Out-Null
+        return $LASTEXITCODE -eq 0
+    }
+    finally {
+        [Environment]::SetEnvironmentVariable(
+            'FOLIO_BASE_URL_TO_VALIDATE',
+            $previousValue,
+            'Process'
+        )
+        if ($nativePreferenceExists) {
+            $PSNativeCommandUseErrorActionPreference = $nativePreference
+        }
+    }
+}
+
+function Set-PrivateEnvPermissions {
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    $currentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+
+    $null = & icacls.exe $Path '/reset' 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        throw 'Could not reset .env permissions before restricting access.'
+    }
+
+    $null = & icacls.exe $Path '/inheritance:r' 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        throw 'Could not disable inherited permissions on .env.'
+    }
+
+    $null = & icacls.exe $Path '/grant:r' "${currentUser}:(F)" 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        throw 'Could not restrict .env permissions to the current Windows user.'
+    }
+}
+
 $existingKey = Get-EnvValue -Name 'FREELLMAPI_API_KEY'
-if (
-    -not [string]::IsNullOrWhiteSpace($existingKey) -and
-    $existingKey -notmatch '(?i)(your-universal-key|your-key|placeholder|example)'
-) {
+$existingBaseUrl = Get-EnvValue -Name 'FREELLMAPI_BASE_URL'
+$existingModel = Get-EnvValue -Name 'FREELLMAPI_MODEL'
+$hasUsableKey = Test-UsableApiKey -Value $existingKey
+$hasSafeBaseUrl = Test-SafeBaseUrl -Value $existingBaseUrl
+
+if ($hasUsableKey -and $hasSafeBaseUrl) {
+    Set-PrivateEnvPermissions -Path $envPath
     Write-Host '[SETUP] A local API key is already configured in .env.'
+    Write-Host '[SETUP] The local file permissions were restricted to your Windows user.'
     Write-Host '[SETUP] Delete .env if you want to replace it with another key.'
     exit 0
 }
 
-Write-Host ''
-Write-Host 'Folio needs a FreeLLMAPI universal key.'
-Write-Host 'The key is saved only in this computer''s .env file and is not uploaded to Git.'
-Write-Host ''
+if ($hasUsableKey) {
+    Write-Host '[SETUP] The existing endpoint is missing or unsafe and will be replaced.'
+    Write-Host '[SETUP] Embedded credentials, query parameters, and fragments are not allowed; remote endpoints must use HTTPS.'
+    $apiKey = $existingKey
+} else {
+    Write-Host ''
+    Write-Host 'Folio needs a FreeLLMAPI universal key.'
+    Write-Host 'The key is saved only in this computer''s .env file and is not uploaded to Git.'
+    Write-Host ''
 
-$secureKey = Read-Host 'Enter your FreeLLMAPI API key' -AsSecureString
-$bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secureKey)
-try {
-    $apiKey = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr)
-}
-finally {
-    [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
+    $secureKey = Read-Host 'Enter your FreeLLMAPI API key' -AsSecureString
+    $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secureKey)
+    try {
+        $apiKey = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr)
+    }
+    finally {
+        [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
+    }
+
+    $apiKey = $apiKey.Trim()
+    if ([string]::IsNullOrWhiteSpace($apiKey)) {
+        throw 'An API key is required. Run start-folio.bat again and enter your key.'
+    }
+    if ($apiKey -match '[\r\n]') {
+        throw 'The API key contains an invalid line break.'
+    }
 }
 
-$apiKey = $apiKey.Trim()
-if ([string]::IsNullOrWhiteSpace($apiKey)) {
-    throw 'An API key is required. Run start-folio.bat again and enter your key.'
-}
-if ($apiKey -match '[\r\n]') {
-    throw 'The API key contains an invalid line break.'
-}
-
-$existingBaseUrl = Get-EnvValue -Name 'FREELLMAPI_BASE_URL'
 $defaultBaseUrl = 'http://127.0.0.1:31415/v1'
-if (-not [string]::IsNullOrWhiteSpace($existingBaseUrl)) {
-    $defaultBaseUrl = $existingBaseUrl
+if ($hasSafeBaseUrl) {
+    $defaultBaseUrl = $existingBaseUrl.Trim()
 }
 
 $baseUrl = Read-Host "FreeLLMAPI endpoint [$defaultBaseUrl]"
@@ -76,28 +163,22 @@ $baseUrl = $baseUrl.Trim()
 if ([string]::IsNullOrWhiteSpace($baseUrl)) {
     $baseUrl = $defaultBaseUrl
 }
-
-$uri = $null
-if (
-    -not [Uri]::TryCreate($baseUrl, [UriKind]::Absolute, [ref]$uri) -or
-    $uri.Scheme -notin @('http', 'https')
-) {
-    throw 'The endpoint must be a valid absolute http:// or https:// URL.'
-}
-if (-not [string]::IsNullOrWhiteSpace($uri.UserInfo)) {
-    throw 'The endpoint must not contain credentials in its URL.'
+if (-not (Test-SafeBaseUrl -Value $baseUrl)) {
+    throw 'The endpoint must be a valid http:// or https:// URL without credentials, query parameters, or fragments. Use https:// for non-loopback hosts.'
 }
 
-$existingModel = Get-EnvValue -Name 'FREELLMAPI_MODEL'
 $defaultModel = 'auto:fast'
 if (-not [string]::IsNullOrWhiteSpace($existingModel)) {
-    $defaultModel = $existingModel
+    $defaultModel = $existingModel.Trim()
 }
 
-$model = Read-Host "FreeLLMAPI model [$defaultModel]"
-$model = $model.Trim()
-if ([string]::IsNullOrWhiteSpace($model)) {
-    $model = $defaultModel
+$model = $defaultModel
+if (-not $hasUsableKey) {
+    $model = Read-Host "FreeLLMAPI model [$defaultModel]"
+    $model = $model.Trim()
+    if ([string]::IsNullOrWhiteSpace($model)) {
+        $model = $defaultModel
+    }
 }
 if ($model -match '[\r\n]') {
     throw 'The model name contains an invalid line break.'
@@ -115,6 +196,10 @@ $lines = @(
 )
 
 $utf8WithoutBom = New-Object System.Text.UTF8Encoding($false)
+if (-not (Test-Path -LiteralPath $envPath)) {
+    [IO.File]::WriteAllText($envPath, '', $utf8WithoutBom)
+}
+Set-PrivateEnvPermissions -Path $envPath
 [IO.File]::WriteAllText($envPath, ($lines -join [Environment]::NewLine), $utf8WithoutBom)
 
 $apiKey = $null
@@ -122,4 +207,5 @@ $secureKey = $null
 
 Write-Host ''
 Write-Host '[SETUP] Saved the local configuration to .env.'
+Write-Host '[SETUP] Restricted .env permissions to your Windows user.'
 Write-Host '[SETUP] Your API key was not printed or uploaded.'

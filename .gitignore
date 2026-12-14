@@ -4,10 +4,10 @@ server/node_modules/
 client/node_modules/
 
 # Environment variables (NEVER commit API keys)
-.env
-.env.local
-server/.env
-client/.env
+.env*
+!.env.example
+server/.env*
+client/.env*
 
 # Build outputs
 server/dist/

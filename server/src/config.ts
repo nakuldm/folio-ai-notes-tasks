@@ -2,6 +2,7 @@ import dotenv from 'dotenv';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { normalizeAiBaseUrl } from './ai/baseUrl.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -46,9 +47,9 @@ export function loadConfig(): AppConfig {
       process.env.FREELLMAPI_UNIVERSAL_KEY ||
       ''
     ).trim(),
-    aiBaseUrl: (
+    aiBaseUrl: normalizeAiBaseUrl(
       process.env.FREELLMAPI_BASE_URL || 'http://localhost:3001/v1'
-    ).replace(/\/+$/, ''),
+    ),
     aiModel: (process.env.FREELLMAPI_MODEL || 'auto:fast').trim(),
   };
 }

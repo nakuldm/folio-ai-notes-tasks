@@ -1,4 +1,5 @@
 import type { AIStatusResponse } from '../../../shared/types.js';
+import { normalizeAiBaseUrl } from './baseUrl.js';
 import {
   type AICompletionOptions,
   type AIProvider,
@@ -33,7 +34,7 @@ export class FreeLlmApiProvider implements AIProvider {
 
   constructor(cfg: FreeLlmApiConfig) {
     this.apiKey = cfg.apiKey.trim();
-    this.baseUrl = cfg.baseUrl.replace(/\/+$/, '');
+    this.baseUrl = normalizeAiBaseUrl(cfg.baseUrl);
     this.model = cfg.model.trim();
     this.timeoutMs = cfg.timeoutMs ?? 30000;
   }
