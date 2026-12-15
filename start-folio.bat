@@ -15,8 +15,8 @@ where node >nul 2>&1 || (
   exit /b 1
 )
 
-node -e "const [major,minor]=process.versions.node.split('.').map(Number);process.exit(major>20||(major===20&&minor>=19)?0:1)" >nul 2>&1 || (
-  echo [ERROR] Node.js 20.19 or newer is required.
+node -e "const [major,minor]=process.versions.node.split('.').map(Number);process.exit((major===20?minor>=19:major>=22&&major<=25)?0:1)" >nul 2>&1 || (
+  echo [ERROR] Node.js 20.19 or newer on a supported release (20, 22-25) is required.
   echo Current version: node
   node --version
   pause

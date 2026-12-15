@@ -10,8 +10,8 @@ command -v node >/dev/null 2>&1 || {
     exit 1
 }
 
-node -e "const [major,minor]=process.versions.node.split('.').map(Number);process.exit(major>20||(major===20&&minor>=19)?0:1)" >/dev/null 2>&1 || {
-    printf '%s\n' '[ERROR] Node.js 20.19 or newer is required.' >&2
+node -e "const [major,minor]=process.versions.node.split('.').map(Number);process.exit((major===20?minor>=19:major>=22&&major<=25)?0:1)" >/dev/null 2>&1 || {
+    printf '%s\n' '[ERROR] Node.js 20.19 or newer on a supported release (20, 22-25) is required.' >&2
     printf 'Current version: ' >&2
     node --version >&2
     exit 1

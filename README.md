@@ -17,7 +17,7 @@ This repository never contains an API key. The launcher asks for a key on first 
 
 ## Requirements
 
-- Node.js 20.19 or newer (or a newer supported LTS release)
+- Node.js 20.19 or newer on Node.js 20, 22, 23, 24, or 25 (Node.js 20.19 and supported LTS releases are recommended)
 - npm 9 or newer
 - Access to one of the supported AI APIs
 

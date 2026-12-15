@@ -4,7 +4,7 @@
   "private": true,
   "description": "Apple-inspired AI-powered notes and task management with OpenAI-compatible, Anthropic, and Gemini support",
   "engines": {
-    "node": ">=20.19.0"
+    "node": ">=20.19.0 <21 || >=22.0.0 <26.0.0"
   },
   "scripts": {
     "install:all": "npm install && npm --prefix server install && npm --prefix client install",
