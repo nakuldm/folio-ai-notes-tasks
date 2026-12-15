@@ -47,6 +47,17 @@ describe('resolveAIConfig', () => {
     expect(result.apiKey).toBe(originalKey);
   });
 
+  it('treats an explicitly configured empty base64 key as authoritative', () => {
+    const result = resolveAIConfig(
+      env({
+        AI_API_KEY_BASE64: '',
+        AI_API_KEY: 'plain-text-key',
+      })
+    );
+
+    expect(result.apiKey).toBe('');
+  });
+
   it.each([
     ['OPENAI_API_KEY', 'openai-compatible'],
     ['FREELLMAPI_API_KEY', 'openai-compatible'],
@@ -119,6 +130,113 @@ describe('resolveAIConfig', () => {
 
     expect(legacyFallback.provider).toBe('openai-compatible');
     expect(legacyFallback.apiKey).toBe('universal-key');
+  });
+
+  it('keeps a legacy-only key on the legacy endpoint and model', () => {
+    const result = resolveAIConfig(
+      env({
+        FREELLMAPI_API_KEY: 'legacy-key',
+      })
+    );
+
+    expect(result).toEqual({
+      provider: 'openai-compatible',
+      apiKey: 'legacy-key',
+      baseUrl: 'http://127.0.0.1:31415/v1',
+      model: 'auto:fast',
+    });
+  });
+
+  it('keeps a legacy universal key on the legacy endpoint and model', () => {
+    const result = resolveAIConfig(
+      env({
+        FREELLMAPI_UNIVERSAL_KEY: 'legacy-universal-key',
+      })
+    );
+
+    expect(result).toEqual({
+      provider: 'openai-compatible',
+      apiKey: 'legacy-universal-key',
+      baseUrl: 'http://127.0.0.1:31415/v1',
+      model: 'auto:fast',
+    });
+  });
+
+  it('uses the legacy profile when an explicit OpenAI-compatible provider has only legacy aliases', () => {
+    const result = resolveAIConfig(
+      env({
+        AI_PROVIDER: 'openai-compatible',
+        FREELLMAPI_API_KEY: 'legacy-key',
+      })
+    );
+
+    expect(result).toEqual({
+      provider: 'openai-compatible',
+      apiKey: 'legacy-key',
+      baseUrl: 'http://127.0.0.1:31415/v1',
+      model: 'auto:fast',
+    });
+  });
+
+  it.each([
+    {
+      FREELLMAPI_API_KEY: 'legacy-key',
+      AI_BASE_URL: 'https://api.openai.com/v1',
+    },
+    {
+      FREELLMAPI_UNIVERSAL_KEY: 'legacy-universal-key',
+      AI_API_KEY: 'canonical-key',
+    },
+    {
+      FREELLMAPI_BASE_URL: 'http://127.0.0.1:31415/v1',
+      AI_MODEL: 'canonical-model',
+    },
+  ])(
+    'rejects mixed legacy and canonical profiles',
+    (values) => {
+      expect(() => resolveAIConfig(env(values))).toThrow(
+        'Legacy FREELLMAPI_* aliases cannot be combined'
+      );
+    }
+  );
+
+  it('prefers a complete OpenAI-compatible profile over a legacy profile', () => {
+    const result = resolveAIConfig(
+      env({
+        OPENAI_API_KEY: 'openai-key',
+        OPENAI_BASE_URL: 'https://openai.example/v1',
+        OPENAI_MODEL: 'openai-model',
+        FREELLMAPI_API_KEY: 'legacy-key',
+        FREELLMAPI_UNIVERSAL_KEY: 'legacy-universal-key',
+        FREELLMAPI_BASE_URL: 'http://127.0.0.1:31415/v1',
+        FREELLMAPI_MODEL: 'auto:fast',
+      })
+    );
+
+    expect(result).toEqual({
+      provider: 'openai-compatible',
+      apiKey: 'openai-key',
+      baseUrl: 'https://openai.example/v1',
+      model: 'openai-model',
+    });
+  });
+
+  it('never reuses a legacy key for an explicitly selected native provider', () => {
+    const result = resolveAIConfig(
+      env({
+        AI_PROVIDER: 'anthropic',
+        FREELLMAPI_API_KEY: 'legacy-key',
+        FREELLMAPI_BASE_URL: 'http://127.0.0.1:31415/v1',
+        FREELLMAPI_MODEL: 'auto:fast',
+      })
+    );
+
+    expect(result).toEqual({
+      provider: 'anthropic',
+      apiKey: '',
+      baseUrl: 'https://api.anthropic.com/v1',
+      model: 'claude-haiku-5-5',
+    });
   });
 
   it('supports all legacy FreeLLMAPI aliases', () => {

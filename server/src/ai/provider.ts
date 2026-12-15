@@ -19,7 +19,8 @@ export type AIErrorCode =
   | 'RATE_LIMITED'
   | 'NETWORK_ERROR'
   | 'API_ERROR'
-  | 'INVALID_RESPONSE';
+  | 'INVALID_RESPONSE'
+  | 'TRUNCATED_RESPONSE';
 
 export class AIProviderError extends Error {
   constructor(
@@ -30,6 +31,14 @@ export class AIProviderError extends Error {
     super(message);
     this.name = 'AIProviderError';
   }
+}
+
+export function truncatedResponseError(): AIProviderError {
+  return new AIProviderError(
+    'TRUNCATED_RESPONSE',
+    'AI provider response was truncated because it reached the output token limit. Please try again.',
+    502
+  );
 }
 
 export interface AIProvider {

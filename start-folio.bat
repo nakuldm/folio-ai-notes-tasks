@@ -10,7 +10,15 @@ cd /d "%~dp0" || (
 
 where node >nul 2>&1 || (
   echo [ERROR] Node.js is not installed or is not available on PATH.
-  echo Install Node.js 20 or newer, then run this file again.
+  echo Install Node.js 20.19 or newer, then run this file again.
+  pause
+  exit /b 1
+)
+
+node -e "const [major,minor]=process.versions.node.split('.').map(Number);process.exit(major>20||(major===20&&minor>=19)?0:1)" >nul 2>&1 || (
+  echo [ERROR] Node.js 20.19 or newer is required.
+  echo Current version: node
+  node --version
   pause
   exit /b 1
 )
@@ -34,6 +42,9 @@ if errorlevel 1 (
   pause
   exit /b 1
 )
+
+set "FOLIO_BACKEND_PORT=3002"
+if exist ".env" for /f "usebackq tokens=1,* delims==" %%A in (".env") do if "%%A"=="PORT" set "FOLIO_BACKEND_PORT=%%B"
 
 if not exist "node_modules\concurrently" (
   echo [SETUP] Installing Folio dependencies. This may take a few minutes...
@@ -72,7 +83,7 @@ if not defined FOLIO_NO_BROWSER (
 echo.
 echo Starting Folio...
 echo Frontend: http://localhost:5173
-echo Backend:  http://localhost:3002
+echo Backend:  http://127.0.0.1:%FOLIO_BACKEND_PORT%
 echo Press Ctrl+C to stop.
 echo.
 

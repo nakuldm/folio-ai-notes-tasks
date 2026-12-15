@@ -64,7 +64,10 @@ function createTemporaryProject(): string {
   return directory;
 }
 
-function runSetup(projectDirectory: string, input = ''): string {
+function executeSetup(
+  projectDirectory: string,
+  input = ''
+): { status: number | null; output: string } {
   const isWindows = process.platform === 'win32';
   const scriptPath = path.join(
     projectDirectory,
@@ -94,8 +97,13 @@ function runSetup(projectDirectory: string, input = ''): string {
 
   const output = `${result.stdout ?? ''}${result.stderr ?? ''}`;
   expect(result.error, output).toBeUndefined();
-  expect(result.status, output).toBe(0);
-  return output;
+  return { status: result.status, output };
+}
+
+function runSetup(projectDirectory: string, input = ''): string {
+  const result = executeSetup(projectDirectory, input);
+  expect(result.status, result.output).toBe(0);
+  return result.output;
 }
 
 function parseEnv(content: string): Record<string, string> {
@@ -146,6 +154,73 @@ describe('first-run setup scripts', () => {
     if (process.platform !== 'win32') {
       expect(statSync(envPath).mode & 0o777).toBe(0o600);
     }
+  });
+
+  it('keeps an explicit legacy-only key on the legacy endpoint', () => {
+    const projectDirectory = createTemporaryProject();
+    const key = 'fixture-legacy-only-key';
+    writeFileSync(
+      path.join(projectDirectory, '.env'),
+      [
+        'AI_PROVIDER=openai-compatible',
+        `FREELLMAPI_API_KEY=${key}`,
+        '',
+      ].join('\n')
+    );
+
+    const output = runSetup(projectDirectory, '\n');
+    const values = parseEnv(
+      readFileSync(path.join(projectDirectory, '.env'), 'utf8')
+    );
+
+    expect(values.AI_PROVIDER).toBe('openai-compatible');
+    expect(values.AI_API_KEY).toBe(key);
+    expect(values.AI_BASE_URL).toBe('http://127.0.0.1:31415/v1');
+    expect(values.AI_MODEL).toBe('auto:fast');
+    expect(output).not.toContain(key);
+  });
+
+  it('migrates a legacy universal key without sending it to OpenAI', () => {
+    const projectDirectory = createTemporaryProject();
+    const key = 'fixture-legacy-universal-key';
+    writeFileSync(
+      path.join(projectDirectory, '.env'),
+      [`FREELLMAPI_UNIVERSAL_KEY=${key}`, ''].join('\n')
+    );
+
+    const output = runSetup(projectDirectory);
+    const values = parseEnv(
+      readFileSync(path.join(projectDirectory, '.env'), 'utf8')
+    );
+
+    expect(values.AI_PROVIDER).toBe('openai-compatible');
+    expect(values.AI_API_KEY).toBe(key);
+    expect(values.AI_BASE_URL).toBe('http://127.0.0.1:31415/v1');
+    expect(values.AI_MODEL).toBe('auto:fast');
+    expect(values.FREELLMAPI_UNIVERSAL_KEY).toBeUndefined();
+    expect(output).not.toContain(key);
+  });
+
+  it('rejects a mixed legacy and canonical profile', () => {
+    const projectDirectory = createTemporaryProject();
+    const key = 'fixture-mixed-profile-key';
+    writeFileSync(
+      path.join(projectDirectory, '.env'),
+      [
+        'AI_PROVIDER=openai-compatible',
+        `FREELLMAPI_UNIVERSAL_KEY=${key}`,
+        'AI_BASE_URL=https://api.openai.com/v1',
+        '',
+      ].join('\n')
+    );
+
+    const result = executeSetup(projectDirectory);
+
+    expect(result.status).not.toBe(0);
+    expect(result.output).toContain(
+      'Legacy FREELLMAPI_* aliases cannot be combined'
+    );
+    expect(result.output).not.toContain(key);
   });
 
   it('keeps unusual keys lossless through the base64 fallback', () => {

@@ -3,14 +3,16 @@ import {
   assertApiKeyConfigured,
   isApiKeyConfigured,
   normalizeApiKey,
-  redactApiKey,
+  safeProviderErrorDetail,
 } from './apiKey.js';
 import { normalizeAiBaseUrl } from './baseUrl.js';
 import {
   type AICompletionOptions,
   type AIProvider,
   AIProviderError,
+  truncatedResponseError,
 } from './provider.js';
+import { readSseEvents } from './sse.js';
 
 export interface GeminiProviderConfig {
   apiKey: string;
@@ -29,9 +31,11 @@ interface GeminiContent {
 }
 
 interface GeminiGenerationConfig {
-  temperature: number;
   maxOutputTokens: number;
   responseMimeType?: 'application/json';
+  thinkingConfig?: {
+    thinkingLevel: 'low';
+  };
 }
 
 interface GeminiPayload {
@@ -43,60 +47,15 @@ interface GeminiPayload {
 }
 
 interface GeminiResponse {
+  error?: unknown;
   candidates?: Array<{
+    finishReason?: string;
     content?: {
       parts?: Array<{
         text?: string;
       }>;
     };
   }>;
-}
-
-async function* readSseData(response: Response): AsyncGenerator<string> {
-  if (!response.body) {
-    throw new AIProviderError(
-      'INVALID_RESPONSE',
-      'AI provider did not return a readable stream.',
-      502
-    );
-  }
-
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = '';
-
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) {
-        buffer += decoder.decode();
-        break;
-      }
-
-      buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split(/\r?\n/);
-      buffer = lines.pop() ?? '';
-
-      for (const rawLine of lines) {
-        const line = rawLine.trim();
-        if (!line.startsWith('data:')) continue;
-        const payload = line.slice('data:'.length).trim();
-        if (payload) {
-          yield payload;
-        }
-      }
-    }
-
-    const finalLine = buffer.trim();
-    if (finalLine.startsWith('data:')) {
-      const payload = finalLine.slice('data:'.length).trim();
-      if (payload) {
-        yield payload;
-      }
-    }
-  } finally {
-    reader.releaseLock();
-  }
 }
 
 export class GeminiProvider implements AIProvider {
@@ -141,12 +100,18 @@ export class GeminiProvider implements AIProvider {
         parts: [{ text: message.content }],
       }));
     const generationConfig: GeminiGenerationConfig = {
-      temperature: options.temperature ?? (stream ? 0.35 : 0.2),
-      maxOutputTokens: options.maxTokens ?? (stream ? 1500 : 512),
+      maxOutputTokens: options.maxTokens ?? (stream ? 4096 : 2048),
     };
 
     if (options.responseFormatJson) {
       generationConfig.responseMimeType = 'application/json';
+    }
+
+    // Gemini 3.8 Flash includes thought tokens in maxOutputTokens. Low
+    // thinking keeps latency and cost predictable while preserving enough
+    // budget for the visible response.
+    if (this.model.replace(/^models\//, '').toLowerCase() === 'gemini-3.8-flash') {
+      generationConfig.thinkingConfig = { thinkingLevel: 'low' };
     }
 
     const payload: GeminiPayload = {
@@ -182,19 +147,13 @@ export class GeminiProvider implements AIProvider {
       );
     }
 
-    let detail = bodyText.slice(0, 240).trim();
+    let detail = '';
     try {
-      const parsed = JSON.parse(bodyText) as {
-        detail?: string;
-        message?: string;
-        error?: { message?: string };
-      };
-      detail = parsed.error?.message || parsed.detail || parsed.message || detail;
+      const parsed = JSON.parse(bodyText) as unknown;
+      detail = safeProviderErrorDetail(parsed, this.apiKey);
     } catch {
-      // Keep the bounded plain-text response detail.
+      detail = safeProviderErrorDetail(bodyText, this.apiKey);
     }
-
-    detail = redactApiKey(detail, this.apiKey);
     return new AIProviderError(
       'API_ERROR',
       `AI provider request failed (${status})${detail ? `: ${detail}` : '.'}`,
@@ -227,6 +186,7 @@ export class GeminiProvider implements AIProvider {
           headers: this.buildHeaders(),
           body: JSON.stringify(this.buildPayload(options, false)),
           signal: controller.signal,
+          redirect: 'error',
         }
       );
 
@@ -244,6 +204,19 @@ export class GeminiProvider implements AIProvider {
           'AI provider returned malformed JSON.',
           502
         );
+      }
+
+      if (data.error !== undefined) {
+        const detail = safeProviderErrorDetail(data.error, this.apiKey);
+        throw new AIProviderError(
+          'API_ERROR',
+          `AI provider request failed${detail ? `: ${detail}` : '.'}`,
+          502
+        );
+      }
+
+      if (data.candidates?.[0]?.finishReason === 'MAX_TOKENS') {
+        throw truncatedResponseError();
       }
 
       const content = this.extractText(data);
@@ -293,6 +266,7 @@ export class GeminiProvider implements AIProvider {
           headers: this.buildHeaders(true),
           body: JSON.stringify(this.buildPayload(options, true)),
           signal: controller.signal,
+          redirect: 'error',
         }
       );
 
@@ -301,15 +275,40 @@ export class GeminiProvider implements AIProvider {
         throw this.mapHttpError(response.status, bodyText);
       }
 
-      for await (const eventData of readSseData(response)) {
+      for await (const event of readSseEvents(response)) {
+        if (event.event === 'error') {
+          const detail = safeProviderErrorDetail(event.data, this.apiKey);
+          throw new AIProviderError(
+            'API_ERROR',
+            `AI provider stream failed${detail ? `: ${detail}` : '.'}`,
+            502
+          );
+        }
+
+        let parsed: GeminiResponse;
         try {
-          const parsed = JSON.parse(eventData) as GeminiResponse;
-          const text = this.extractText(parsed);
-          if (text) {
-            yield text;
-          }
+          parsed = JSON.parse(event.data) as GeminiResponse;
         } catch {
           // Ignore malformed SSE keep-alive chunks.
+          continue;
+        }
+
+        if (parsed.error !== undefined) {
+          const detail = safeProviderErrorDetail(parsed.error, this.apiKey);
+          throw new AIProviderError(
+            'API_ERROR',
+            `AI provider stream failed${detail ? `: ${detail}` : '.'}`,
+            502
+          );
+        }
+
+        if (parsed.candidates?.[0]?.finishReason === 'MAX_TOKENS') {
+          throw truncatedResponseError();
+        }
+
+        const text = this.extractText(parsed);
+        if (text) {
+          yield text;
         }
       }
     } catch (error) {
@@ -349,7 +348,7 @@ export class GeminiProvider implements AIProvider {
     try {
       await this.complete({
         messages: [{ role: 'user', content: 'Reply with OK.' }],
-        maxTokens: 8,
+        maxTokens: 512,
         temperature: 0,
       });
       return {

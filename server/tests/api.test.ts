@@ -197,6 +197,39 @@ describe('Folio Backend API', () => {
     db.close();
   });
 
+  it('does not grant arbitrary browser origins access to the local API', async () => {
+    const db = createDatabase(':memory:');
+    const app = createApp({
+      db,
+      aiProvider: new MockAiProvider(async () => '{}'),
+    });
+
+    const res = await request(app)
+      .get('/api/health')
+      .set('Origin', 'https://untrusted.example')
+      .expect(403);
+
+    expect(res.headers['access-control-allow-origin']).toBeUndefined();
+    expect(res.body.error).toBe('Origin is not allowed.');
+    db.close();
+  });
+
+  it('allows the known local development origin', async () => {
+    const db = createDatabase(':memory:');
+    const app = createApp({
+      db,
+      aiProvider: new MockAiProvider(async () => '{}'),
+    });
+
+    const res = await request(app)
+      .get('/api/health')
+      .set('Origin', 'http://localhost:5173')
+      .expect(200);
+
+    expect(res.headers['access-control-allow-origin']).toBeUndefined();
+    db.close();
+  });
+
   it('furnishes lines with structured JSON validation and strips <think> tags', async () => {
     const db = createDatabase(':memory:');
     const provider = new MockAiProvider(async () =>

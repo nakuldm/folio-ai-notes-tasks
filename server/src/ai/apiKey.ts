@@ -50,3 +50,50 @@ export function redactApiKey(value: string, apiKey: string): string {
   const normalized = normalizeApiKey(apiKey);
   return normalized ? value.split(normalized).join('[redacted]') : value;
 }
+
+/** Extracts a bounded, key-redacted detail from provider-controlled error data. */
+export function safeProviderErrorDetail(
+  value: unknown,
+  apiKey: string
+): string {
+  let detail = '';
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (
+      trimmed.startsWith('{') ||
+      trimmed.startsWith('[') ||
+      trimmed.startsWith('"')
+    ) {
+      try {
+        return safeProviderErrorDetail(JSON.parse(trimmed), apiKey);
+      } catch {
+        // Fall through and redact the original plain-text value.
+      }
+    }
+    detail = value;
+  } else if (value && typeof value === 'object') {
+    const record = value as {
+      message?: unknown;
+      detail?: unknown;
+      error?: { message?: unknown } | string;
+    };
+    const nestedError =
+      typeof record.error === 'object' && record.error
+        ? record.error.message
+        : undefined;
+    const candidate =
+      record.message ?? record.detail ?? nestedError ?? record.error;
+    if (typeof candidate === 'string') {
+      detail = candidate;
+    } else {
+      try {
+        detail = JSON.stringify(value);
+      } catch {
+        detail = '';
+      }
+    }
+  }
+
+  detail = redactApiKey(detail, apiKey).replace(/\s+/g, ' ').trim();
+  return detail.slice(0, 240);
+}

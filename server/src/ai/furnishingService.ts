@@ -101,7 +101,9 @@ export class FurnishingService {
         { role: 'user', content: userPrompt },
       ],
       temperature: 0.15,
-      maxTokens: Math.min(400, Math.max(120, Math.ceil(trimmed.length * 1.8))),
+      // The budget includes reasoning tokens on native reasoning models, so
+      // leave ample headroom for a small visible JSON response.
+      maxTokens: Math.min(3200, Math.max(1600, Math.ceil(trimmed.length * 2.5))),
       responseFormatJson: true,
     });
 

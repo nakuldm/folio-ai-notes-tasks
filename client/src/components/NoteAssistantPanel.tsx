@@ -55,6 +55,8 @@ export function NoteAssistantPanel({
 
   if (!open) return null;
 
+  const outputCanBeApplied = Boolean(output.trim()) && !error;
+
   const runCommand = async (command: NoteAssistCommand) => {
     if (!notePlainText.trim()) {
       setError('Write some content in your note first.');
@@ -99,7 +101,7 @@ export function NoteAssistantPanel({
   };
 
   const handleApplyReplace = () => {
-    if (!output.trim()) return;
+    if (!outputCanBeApplied) return;
     const html = markdownToTipTapHtml(output);
     onReplaceNote(html, output);
     setOutput('');
@@ -108,7 +110,7 @@ export function NoteAssistantPanel({
   };
 
   const handleApplyAppend = () => {
-    if (!output.trim()) return;
+    if (!outputCanBeApplied) return;
     const html = markdownToTipTapHtml(output);
     onAppendToNote(html, output);
     setOutput('');
@@ -200,16 +202,18 @@ export function NoteAssistantPanel({
               <div className="pt-2 border-t border-neutral-200/70 dark:border-neutral-800 flex items-center gap-2">
                 <button
                   type="button"
+                  disabled={!outputCanBeApplied}
                   onClick={handleApplyReplace}
-                  className="flex-1 inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-blush-500 hover:bg-blush-600 text-white text-xs font-medium transition-colors"
+                  className="flex-1 inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-blush-500 hover:bg-blush-600 text-white text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   <Check className="w-3.5 h-3.5" />
                   Replace
                 </button>
                 <button
                   type="button"
+                  disabled={!outputCanBeApplied}
                   onClick={handleApplyAppend}
-                  className="flex-1 inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-neutral-200 dark:border-neutral-700 bg-surface dark:bg-surface-dark hover:bg-subtle dark:hover:bg-subtle-dark text-xs font-medium text-neutral-700 dark:text-neutral-200 transition-colors"
+                  className="flex-1 inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-neutral-200 dark:border-neutral-700 bg-surface dark:bg-surface-dark hover:bg-subtle dark:hover:bg-subtle-dark text-xs font-medium text-neutral-700 dark:text-neutral-200 transition-colors disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   <Plus className="w-3.5 h-3.5" />
                   Append

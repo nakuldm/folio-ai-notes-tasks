@@ -3,7 +3,7 @@ import {
   assertApiKeyConfigured,
   isApiKeyConfigured,
   normalizeApiKey,
-  redactApiKey,
+  safeProviderErrorDetail,
 } from './apiKey.js';
 import { normalizeAiBaseUrl } from './baseUrl.js';
 import {
@@ -11,7 +11,9 @@ import {
   type AIProvider,
   AIProviderError,
   stripReasoningTags,
+  truncatedResponseError,
 } from './provider.js';
+import { readSseEvents } from './sse.js';
 
 export interface OpenAiCompatibleProviderConfig {
   apiKey: string;
@@ -25,8 +27,9 @@ export type OpenAICompatibleProviderConfig = OpenAiCompatibleProviderConfig;
 interface ChatCompletionPayload {
   model: string;
   messages: AICompletionOptions['messages'];
-  temperature: number;
-  max_tokens: number;
+  temperature?: number;
+  max_tokens?: number;
+  max_completion_tokens?: number;
   stream: boolean;
   response_format?: {
     type: 'json_object';
@@ -34,7 +37,9 @@ interface ChatCompletionPayload {
 }
 
 interface ChatCompletionResponse {
+  error?: unknown;
   choices?: Array<{
+    finish_reason?: string | null;
     message?: {
       content?: string | null;
     };
@@ -42,7 +47,9 @@ interface ChatCompletionResponse {
 }
 
 interface ChatCompletionStreamEvent {
+  error?: unknown;
   choices?: Array<{
+    finish_reason?: string | null;
     delta?: {
       content?: string | null;
     };
@@ -52,6 +59,25 @@ interface ChatCompletionStreamEvent {
 interface ReasoningFilterState {
   insideThink: boolean;
   pending: string;
+}
+
+/**
+ * OpenAI reasoning models use `max_completion_tokens` instead of the legacy
+ * `max_tokens` field and reject explicit sampling values such as
+ * `temperature`. The final path segment is checked so routed model names such
+ * as `openai/o3-mini` are recognized as well.
+ */
+function isKnownReasoningModel(model: string): boolean {
+  const normalized = (model.trim().toLowerCase().split('/').pop() ?? '');
+  if (normalized.includes('chat-latest')) {
+    return false;
+  }
+
+  return (
+    /^o\d(?:$|[-.])/.test(normalized) ||
+    /^gpt-(?:5|6)(?:$|[-.])/.test(normalized) ||
+    /^codex(?:$|-)/.test(normalized)
+  );
 }
 
 function partialTagSuffixLength(text: string, tag: string): number {
@@ -105,65 +131,20 @@ function* filterReasoningChunk(
   }
 }
 
-async function* readSseData(response: Response): AsyncGenerator<string> {
-  if (!response.body) {
-    throw new AIProviderError(
-      'INVALID_RESPONSE',
-      'AI provider did not return a readable stream.',
-      502
-    );
-  }
-
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = '';
-
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) {
-        buffer += decoder.decode();
-        break;
-      }
-
-      buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split(/\r?\n/);
-      buffer = lines.pop() ?? '';
-
-      for (const rawLine of lines) {
-        const line = rawLine.trim();
-        if (!line.startsWith('data:')) continue;
-        const payload = line.slice('data:'.length).trim();
-        if (payload) {
-          yield payload;
-        }
-      }
-    }
-
-    const finalLine = buffer.trim();
-    if (finalLine.startsWith('data:')) {
-      const payload = finalLine.slice('data:'.length).trim();
-      if (payload) {
-        yield payload;
-      }
-    }
-  } finally {
-    reader.releaseLock();
-  }
-}
-
 export class OpenAiCompatibleProvider implements AIProvider {
   readonly name = 'OpenAI-compatible';
   readonly model: string;
   readonly baseUrl: string;
   private readonly apiKey: string;
   private readonly timeoutMs: number;
+  private readonly reasoningModel: boolean;
 
   constructor(config: OpenAiCompatibleProviderConfig) {
     this.apiKey = normalizeApiKey(config.apiKey);
     this.baseUrl = normalizeAiBaseUrl(config.baseUrl);
     this.model = config.model.trim();
     this.timeoutMs = config.timeoutMs ?? 30000;
+    this.reasoningModel = isKnownReasoningModel(this.model);
   }
 
   isConfigured(): boolean {
@@ -186,13 +167,19 @@ export class OpenAiCompatibleProvider implements AIProvider {
     options: AICompletionOptions,
     stream: boolean
   ): ChatCompletionPayload {
+    const maxTokens = options.maxTokens ?? (stream ? 4096 : 2048);
     const payload: ChatCompletionPayload = {
       model: this.model,
       messages: options.messages,
-      temperature: options.temperature ?? (stream ? 0.35 : 0.2),
-      max_tokens: options.maxTokens ?? (stream ? 1500 : 512),
       stream,
     };
+
+    if (this.reasoningModel) {
+      payload.max_completion_tokens = maxTokens;
+    } else {
+      payload.temperature = options.temperature ?? (stream ? 0.35 : 0.2);
+      payload.max_tokens = maxTokens;
+    }
 
     if (options.responseFormatJson && !stream) {
       payload.response_format = { type: 'json_object' };
@@ -218,19 +205,13 @@ export class OpenAiCompatibleProvider implements AIProvider {
       );
     }
 
-    let detail = bodyText.slice(0, 240).trim();
+    let detail = '';
     try {
-      const parsed = JSON.parse(bodyText) as {
-        detail?: string;
-        message?: string;
-        error?: { message?: string };
-      };
-      detail = parsed.error?.message || parsed.detail || parsed.message || detail;
+      const parsed = JSON.parse(bodyText) as unknown;
+      detail = safeProviderErrorDetail(parsed, this.apiKey);
     } catch {
-      // Keep the bounded plain-text response detail.
+      detail = safeProviderErrorDetail(bodyText, this.apiKey);
     }
-
-    detail = redactApiKey(detail, this.apiKey);
     return new AIProviderError(
       'API_ERROR',
       `AI provider request failed (${status})${detail ? `: ${detail}` : '.'}`,
@@ -238,13 +219,124 @@ export class OpenAiCompatibleProvider implements AIProvider {
     );
   }
 
-  private explicitlyRejectsResponseFormat(status: number, bodyText: string): boolean {
+  private explicitlyRejectsParameter(
+    status: number,
+    bodyText: string,
+    parameter: string
+  ): boolean {
     if (status !== 400 && status !== 422) {
       return false;
     }
 
-    const normalized = bodyText.toLowerCase();
-    return normalized.includes('response_format') || normalized.includes('response format');
+    const rejectedParameter = this.extractRejectedParameter(bodyText);
+    if (!rejectedParameter) {
+      return false;
+    }
+
+    const normalizedRejected = rejectedParameter
+      .trim()
+      .toLowerCase()
+      .replace(/\s+/g, '_');
+    const normalizedExpected = parameter.trim().toLowerCase();
+    return (
+      normalizedRejected === normalizedExpected ||
+      normalizedRejected.endsWith(`.${normalizedExpected}`)
+    );
+  }
+
+  private extractRejectedParameter(bodyText: string): string | undefined {
+    try {
+      const parsed = JSON.parse(bodyText) as {
+        param?: unknown;
+        parameter?: unknown;
+        error?: {
+          param?: unknown;
+          parameter?: unknown;
+        };
+      };
+      const candidates = [
+        parsed.error?.param,
+        parsed.error?.parameter,
+        parsed.param,
+        parsed.parameter,
+      ];
+      for (const candidate of candidates) {
+        if (typeof candidate === 'string' && candidate.trim()) {
+          return candidate.trim();
+        }
+      }
+    } catch {
+      // Fall through to the common message formats below.
+    }
+
+    const patterns = [
+      /(?:unsupported|unknown|invalid)\s+parameter:?\s*(?:['"`]([a-z0-9_ ]+)['"`]|([a-z0-9_]+))/i,
+      /parameter\s+(?:['"`]([a-z0-9_ ]+)['"`]|([a-z0-9_]+))\s+(?:is|was)\s+(?:not supported|unsupported|invalid)/i,
+      /(?:['"`]([a-z0-9_ ]+)['"`]|([a-z0-9_]+))\s+(?:is|was)\s+not\s+supported/i,
+      /does not support (?:the )?(?:parameter )?(?:['"`]([a-z0-9_ ]+)['"`]|([a-z0-9_]+))/i,
+    ];
+
+    for (const pattern of patterns) {
+      const match = pattern.exec(bodyText);
+      const candidate = match?.[1] ?? match?.[2];
+      if (candidate) {
+        return candidate.trim().replace(/[.'"`]+$/g, '');
+      }
+    }
+
+    return undefined;
+  }
+
+  private explicitlyRejectsResponseFormat(status: number, bodyText: string): boolean {
+    return this.explicitlyRejectsParameter(status, bodyText, 'response_format');
+  }
+
+  /**
+   * Builds one conservative compatibility retry for providers that explicitly
+   * reject a supported request field. The retry is never triggered by a
+   * generic 400 response, and it never forwards credentials to a new host.
+   */
+  private buildCompatibilityRetryPayload(
+    payload: ChatCompletionPayload,
+    status: number,
+    bodyText: string
+  ): ChatCompletionPayload | undefined {
+    const retryPayload: ChatCompletionPayload = { ...payload };
+    let changed = false;
+
+    if (
+      retryPayload.response_format &&
+      this.explicitlyRejectsResponseFormat(status, bodyText)
+    ) {
+      delete retryPayload.response_format;
+      changed = true;
+    }
+
+    if (
+      retryPayload.max_completion_tokens !== undefined &&
+      this.explicitlyRejectsParameter(status, bodyText, 'max_completion_tokens')
+    ) {
+      retryPayload.max_tokens = retryPayload.max_completion_tokens;
+      delete retryPayload.max_completion_tokens;
+      changed = true;
+    } else if (
+      retryPayload.max_tokens !== undefined &&
+      this.explicitlyRejectsParameter(status, bodyText, 'max_tokens')
+    ) {
+      retryPayload.max_completion_tokens = retryPayload.max_tokens;
+      delete retryPayload.max_tokens;
+      changed = true;
+    }
+
+    if (
+      retryPayload.temperature !== undefined &&
+      this.explicitlyRejectsParameter(status, bodyText, 'temperature')
+    ) {
+      delete retryPayload.temperature;
+      changed = true;
+    }
+
+    return changed ? retryPayload : undefined;
   }
 
   private async post(
@@ -256,6 +348,7 @@ export class OpenAiCompatibleProvider implements AIProvider {
       headers: this.buildHeaders(payload.stream),
       body: JSON.stringify(payload),
       signal,
+      redirect: 'error',
     });
 
     if (response.ok) {
@@ -263,17 +356,18 @@ export class OpenAiCompatibleProvider implements AIProvider {
     }
 
     let errorText = await response.text().catch(() => '');
-    if (
-      payload.response_format &&
-      this.explicitlyRejectsResponseFormat(response.status, errorText)
-    ) {
-      const retryPayload: ChatCompletionPayload = { ...payload };
-      delete retryPayload.response_format;
+    const retryPayload = this.buildCompatibilityRetryPayload(
+      payload,
+      response.status,
+      errorText
+    );
+    if (retryPayload) {
       response = await fetch(`${this.baseUrl}/chat/completions`, {
         method: 'POST',
         headers: this.buildHeaders(payload.stream),
         body: JSON.stringify(retryPayload),
         signal,
+        redirect: 'error',
       });
       errorText = response.ok ? '' : await response.text().catch(() => '');
     }
@@ -309,6 +403,19 @@ export class OpenAiCompatibleProvider implements AIProvider {
           'AI provider returned malformed JSON.',
           502
         );
+      }
+
+      if (data.error !== undefined) {
+        const detail = safeProviderErrorDetail(data.error, this.apiKey);
+        throw new AIProviderError(
+          'API_ERROR',
+          `AI provider request failed${detail ? `: ${detail}` : '.'}`,
+          502
+        );
+      }
+
+      if (data.choices?.[0]?.finish_reason === 'length') {
+        throw truncatedResponseError();
       }
 
       const content = data.choices?.[0]?.message?.content;
@@ -363,21 +470,46 @@ export class OpenAiCompatibleProvider implements AIProvider {
         pending: '',
       };
 
-      for await (const eventData of readSseData(response)) {
-        if (eventData === '[DONE]') {
+      for await (const event of readSseEvents(response)) {
+        if (event.data === '[DONE]') {
           continue;
         }
 
+        if (event.event === 'error') {
+          const detail = safeProviderErrorDetail(event.data, this.apiKey);
+          throw new AIProviderError(
+            'API_ERROR',
+            `AI provider stream failed${detail ? `: ${detail}` : '.'}`,
+            502
+          );
+        }
+
+        let parsed: ChatCompletionStreamEvent;
         try {
-          const parsed = JSON.parse(eventData) as ChatCompletionStreamEvent;
-          const delta = parsed.choices?.[0]?.delta?.content;
-          if (typeof delta !== 'string' || !delta) {
-            continue;
-          }
-          yield* filterReasoningChunk(reasoningState, delta);
+          parsed = JSON.parse(event.data) as ChatCompletionStreamEvent;
         } catch {
           // Ignore malformed SSE keep-alive chunks.
+          continue;
         }
+
+        if (parsed.error !== undefined) {
+          const detail = safeProviderErrorDetail(parsed.error, this.apiKey);
+          throw new AIProviderError(
+            'API_ERROR',
+            `AI provider stream failed${detail ? `: ${detail}` : '.'}`,
+            502
+          );
+        }
+
+        if (parsed.choices?.[0]?.finish_reason === 'length') {
+          throw truncatedResponseError();
+        }
+
+        const delta = parsed.choices?.[0]?.delta?.content;
+        if (typeof delta !== 'string' || !delta) {
+          continue;
+        }
+        yield* filterReasoningChunk(reasoningState, delta);
       }
     } catch (error) {
       if (error instanceof AIProviderError) {
@@ -416,7 +548,7 @@ export class OpenAiCompatibleProvider implements AIProvider {
     try {
       await this.complete({
         messages: [{ role: 'user', content: 'Reply with OK.' }],
-        maxTokens: 8,
+        maxTokens: 256,
         temperature: 0,
       });
       return {

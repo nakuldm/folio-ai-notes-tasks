@@ -53,6 +53,17 @@ resolved_env_value() {
     read_env_value "$name"
 }
 
+has_resolved_variable() {
+    local name="$1"
+    if printenv "$name" >/dev/null 2>&1; then
+        return 0
+    fi
+    if [[ -f "$env_file" ]] && grep -Eq "^[[:space:]]*${name}=" "$env_file"; then
+        return 0
+    fi
+    return 1
+}
+
 first_resolved_value() {
     local name=''
     local value=''
@@ -185,7 +196,7 @@ provider_key_aliases() {
             printf '%s' 'GEMINI_API_KEY GOOGLE_API_KEY'
             ;;
         *)
-            printf '%s' 'OPENAI_API_KEY FREELLMAPI_API_KEY FREELLMAPI_UNIVERSAL_KEY'
+            printf '%s' 'OPENAI_API_KEY'
             ;;
     esac
 }
@@ -199,7 +210,7 @@ provider_base_aliases() {
             printf '%s' 'GEMINI_BASE_URL GOOGLE_GENERATIVE_AI_BASE_URL'
             ;;
         *)
-            printf '%s' 'OPENAI_BASE_URL FREELLMAPI_BASE_URL'
+            printf '%s' 'OPENAI_BASE_URL'
             ;;
     esac
 }
@@ -213,7 +224,7 @@ provider_model_aliases() {
             printf '%s' 'GEMINI_MODEL GOOGLE_GENERATIVE_AI_MODEL'
             ;;
         *)
-            printf '%s' 'OPENAI_MODEL FREELLMAPI_MODEL'
+            printf '%s' 'OPENAI_MODEL'
             ;;
     esac
 }
@@ -267,19 +278,39 @@ else
     provider_source='selected'
 fi
 
+if [[ "$provider_kind" == 'openai-compatible' && "$provider_source" == 'explicit' ]]; then
+    if has_any_resolved_value OPENAI_API_KEY OPENAI_BASE_URL OPENAI_MODEL; then
+        provider_source='alias'
+    elif has_any_resolved_value FREELLMAPI_API_KEY FREELLMAPI_UNIVERSAL_KEY FREELLMAPI_BASE_URL FREELLMAPI_MODEL; then
+        provider_source='legacy'
+    fi
+fi
+
 if [[ "$provider_source" == 'legacy' ]]; then
+    if has_resolved_variable AI_API_KEY_BASE64 || has_any_resolved_value AI_API_KEY AI_BASE_URL AI_MODEL; then
+        printf '%s\n' '[ERROR] Legacy FREELLMAPI_* aliases cannot be combined with canonical AI_API_KEY, AI_API_KEY_BASE64, AI_BASE_URL, or AI_MODEL values. Remove the stale values and configure one profile.' >&2
+        exit 1
+    fi
     printf '%s\n' '[SETUP] Detected the legacy FreeLLMAPI configuration; using the OpenAI-compatible adapter.'
 elif [[ "$provider_source" == 'alias' ]]; then
     printf '%s\n' "[SETUP] Detected an existing $(provider_label "$provider_kind") configuration."
 fi
 
-read -r -a key_aliases <<< "$(provider_key_aliases "$provider_kind")"
-read -r -a base_aliases <<< "$(provider_base_aliases "$provider_kind")"
-read -r -a model_aliases <<< "$(provider_model_aliases "$provider_kind")"
+if [[ "$provider_source" == 'legacy' ]]; then
+    key_aliases=(FREELLMAPI_API_KEY FREELLMAPI_UNIVERSAL_KEY)
+    base_aliases=(FREELLMAPI_BASE_URL)
+    model_aliases=(FREELLMAPI_MODEL)
+else
+    read -r -a key_aliases <<< "$(provider_key_aliases "$provider_kind")"
+    read -r -a base_aliases <<< "$(provider_base_aliases "$provider_kind")"
+    read -r -a model_aliases <<< "$(provider_model_aliases "$provider_kind")"
+fi
 
 encoded_key="$(resolved_env_value AI_API_KEY_BASE64)"
+encoded_key_is_configured=false
 existing_key=''
-if [[ -n "$(trim_whitespace "$encoded_key")" ]]; then
+if has_resolved_variable AI_API_KEY_BASE64; then
+    encoded_key_is_configured=true
     existing_key="$(decode_api_key "$encoded_key")"
 else
     existing_key="$(first_resolved_value AI_API_KEY "${key_aliases[@]}")"
@@ -393,7 +424,9 @@ fi
 {
     printf '%s\n' '# Local Folio configuration. This file is excluded from Git.'
     printf 'AI_PROVIDER=%s\n' "$provider_kind"
-    if is_dotenv_safe_api_key "$api_key"; then
+    if [[ "$key_was_existing" == true && "$encoded_key_is_configured" == true ]]; then
+        printf 'AI_API_KEY_BASE64=%s\n' "$(trim_whitespace "$encoded_key")"
+    elif is_dotenv_safe_api_key "$api_key"; then
         printf 'AI_API_KEY=%s\n' "$api_key"
     else
         printf 'AI_API_KEY_BASE64=%s\n' "$(encode_api_key "$api_key")"

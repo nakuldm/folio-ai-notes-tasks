@@ -94,6 +94,19 @@ function Find-FirstResolvedValue {
     return $null
 }
 
+function Test-AnyResolvedValue {
+    param([Parameter(Mandatory = $true)][string[]]$Names)
+
+    foreach ($name in $Names) {
+        $value = Get-ResolvedEnvValue -Name $name
+        if (-not [string]::IsNullOrWhiteSpace($value)) {
+            return $true
+        }
+    }
+
+    return $false
+}
+
 function Test-UsableApiKey {
     param([AllowNull()][string]$Value)
 
@@ -246,15 +259,23 @@ function Get-ProviderSpec {
                 Label = 'OpenAI-compatible API'
                 DefaultBaseUrl = 'https://api.openai.com/v1'
                 DefaultModel = 'gpt-4o-mini'
-                KeyAliases = @(
-                    'OPENAI_API_KEY',
-                    'FREELLMAPI_API_KEY',
-                    'FREELLMAPI_UNIVERSAL_KEY'
-                )
-                BaseAliases = @('OPENAI_BASE_URL', 'FREELLMAPI_BASE_URL')
-                ModelAliases = @('OPENAI_MODEL', 'FREELLMAPI_MODEL')
+                KeyAliases = @('OPENAI_API_KEY')
+                BaseAliases = @('OPENAI_BASE_URL')
+                ModelAliases = @('OPENAI_MODEL')
             }
         }
+    }
+}
+
+function Get-LegacyProviderSpec {
+    return @{
+        Kind = 'openai-compatible'
+        Label = 'FreeLLMAPI (legacy OpenAI-compatible profile)'
+        DefaultBaseUrl = 'http://127.0.0.1:31415/v1'
+        DefaultModel = 'auto:fast'
+        KeyAliases = @('FREELLMAPI_API_KEY', 'FREELLMAPI_UNIVERSAL_KEY')
+        BaseAliases = @('FREELLMAPI_BASE_URL')
+        ModelAliases = @('FREELLMAPI_MODEL')
     }
 }
 
@@ -281,10 +302,12 @@ function Find-ProviderAlias {
     $providerAliasSets = @(
         @{
             Kind = 'anthropic'
+            Source = 'alias'
             Names = @('ANTHROPIC_API_KEY', 'ANTHROPIC_BASE_URL', 'ANTHROPIC_MODEL')
         },
         @{
             Kind = 'gemini'
+            Source = 'alias'
             Names = @(
                 'GEMINI_API_KEY',
                 'GOOGLE_API_KEY',
@@ -296,6 +319,7 @@ function Find-ProviderAlias {
         },
         @{
             Kind = 'openai-compatible'
+            Source = 'alias'
             Names = @('OPENAI_API_KEY', 'OPENAI_BASE_URL', 'OPENAI_MODEL')
         },
         @{
@@ -365,7 +389,32 @@ if ($null -eq $providerKind) {
     $providerSource = 'selected'
 }
 
-$provider = Get-ProviderSpec -Kind $providerKind
+if ($providerKind -eq 'openai-compatible' -and $providerSource -eq 'explicit') {
+    if (Test-AnyResolvedValue -Names @('OPENAI_API_KEY', 'OPENAI_BASE_URL', 'OPENAI_MODEL')) {
+        $providerSource = 'alias'
+    }
+    elseif (Test-AnyResolvedValue -Names @('FREELLMAPI_API_KEY', 'FREELLMAPI_UNIVERSAL_KEY', 'FREELLMAPI_BASE_URL', 'FREELLMAPI_MODEL')) {
+        $providerSource = 'legacy'
+    }
+}
+
+$provider = if ($providerSource -eq 'legacy') {
+    Get-LegacyProviderSpec
+}
+else {
+    Get-ProviderSpec -Kind $providerKind
+}
+
+if ($providerSource -eq 'legacy') {
+    $canonicalBase64Key = Get-ResolvedEnvValue -Name 'AI_API_KEY_BASE64'
+    if (
+        $null -ne $canonicalBase64Key -or
+        (Test-AnyResolvedValue -Names @('AI_API_KEY', 'AI_BASE_URL', 'AI_MODEL'))
+    ) {
+        throw 'Legacy FREELLMAPI_* aliases cannot be combined with canonical AI_API_KEY, AI_API_KEY_BASE64, AI_BASE_URL, or AI_MODEL values. Remove the stale values and configure one profile.'
+    }
+}
+
 if ($providerSource -eq 'legacy') {
     Write-Host "[SETUP] Detected the legacy FreeLLMAPI configuration; using the OpenAI-compatible adapter."
 }
@@ -375,7 +424,7 @@ elseif ($providerSource -eq 'alias') {
 
 $encodedKey = Get-ResolvedEnvValue -Name 'AI_API_KEY_BASE64'
 $existingKey = $null
-if (-not [string]::IsNullOrWhiteSpace($encodedKey)) {
+if ($null -ne $encodedKey) {
     $existingKey = ConvertFrom-Base64Utf8 -Value $encodedKey
 }
 else {
@@ -473,7 +522,10 @@ $canonicalLines = @(
     '# Local Folio configuration. This file is excluded from Git.'
     "AI_PROVIDER=$($provider.Kind)"
 )
-if (Test-DotenvSafeApiKey -Value $apiKey) {
+if ($keyWasExisting -and $null -ne $encodedKey) {
+    $canonicalLines += "AI_API_KEY_BASE64=$($encodedKey.Trim())"
+}
+elseif (Test-DotenvSafeApiKey -Value $apiKey) {
     $canonicalLines += "AI_API_KEY=$apiKey"
 }
 else {

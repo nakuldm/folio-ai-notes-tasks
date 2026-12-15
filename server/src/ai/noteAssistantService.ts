@@ -59,7 +59,8 @@ export class NoteAssistantService {
         { role: 'user', content: userPrompt },
       ],
       temperature: 0.3,
-      maxTokens: 1800,
+      // The budget includes reasoning tokens on native reasoning models.
+      maxTokens: 4096,
       signal,
     });
   }

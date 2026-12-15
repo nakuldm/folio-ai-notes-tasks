@@ -153,7 +153,8 @@ export class TaskAssistantService {
         { role: 'user', content: userPrompt },
       ],
       temperature: 0.2,
-      maxTokens: 1400,
+      // The budget includes reasoning tokens on native reasoning models.
+      maxTokens: 4096,
       responseFormatJson: true,
     });
 

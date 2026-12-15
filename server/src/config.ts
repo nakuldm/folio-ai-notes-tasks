@@ -35,49 +35,53 @@ export interface AIConfig {
   model: string;
 }
 
-interface ProviderAliases {
+interface ProviderProfile {
   apiKey: readonly string[];
   baseUrl: readonly string[];
   model: readonly string[];
+  defaults: {
+    baseUrl: string;
+    model: string;
+  };
 }
 
-const PROVIDER_ALIASES: Record<AIProviderKind, ProviderAliases> = {
+const PROVIDER_PROFILES: Record<AIProviderKind, ProviderProfile> = {
   'openai-compatible': {
-    apiKey: [
-      'OPENAI_API_KEY',
-      'FREELLMAPI_API_KEY',
-      'FREELLMAPI_UNIVERSAL_KEY',
-    ],
-    baseUrl: ['OPENAI_BASE_URL', 'FREELLMAPI_BASE_URL'],
-    model: ['OPENAI_MODEL', 'FREELLMAPI_MODEL'],
+    apiKey: ['OPENAI_API_KEY'],
+    baseUrl: ['OPENAI_BASE_URL'],
+    model: ['OPENAI_MODEL'],
+    defaults: {
+      baseUrl: 'https://api.openai.com/v1',
+      model: 'gpt-4o-mini',
+    },
   },
   anthropic: {
     apiKey: ['ANTHROPIC_API_KEY'],
     baseUrl: ['ANTHROPIC_BASE_URL'],
     model: ['ANTHROPIC_MODEL'],
+    defaults: {
+      baseUrl: 'https://api.anthropic.com/v1',
+      model: 'claude-haiku-5-5',
+    },
   },
   gemini: {
     apiKey: ['GEMINI_API_KEY', 'GOOGLE_API_KEY'],
     baseUrl: ['GEMINI_BASE_URL', 'GOOGLE_GENERATIVE_AI_BASE_URL'],
     model: ['GEMINI_MODEL', 'GOOGLE_GENERATIVE_AI_MODEL'],
+    defaults: {
+      baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+      model: 'gemini-3.8-flash',
+    },
   },
 };
 
-const PROVIDER_DEFAULTS: Record<
-  AIProviderKind,
-  { baseUrl: string; model: string }
-> = {
-  'openai-compatible': {
-    baseUrl: 'https://api.openai.com/v1',
-    model: 'gpt-4o-mini',
-  },
-  anthropic: {
-    baseUrl: 'https://api.anthropic.com/v1',
-    model: 'claude-haiku-5-5',
-  },
-  gemini: {
-    baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
-    model: 'gemini-3.8-flash',
+const LEGACY_FREELLMAPI_PROFILE: ProviderProfile = {
+  apiKey: ['FREELLMAPI_API_KEY', 'FREELLMAPI_UNIVERSAL_KEY'],
+  baseUrl: ['FREELLMAPI_BASE_URL'],
+  model: ['FREELLMAPI_MODEL'],
+  defaults: {
+    baseUrl: 'http://127.0.0.1:31415/v1',
+    model: 'auto:fast',
   },
 };
 
@@ -114,6 +118,15 @@ function hasAnyAlias(
   return firstNonBlank(env, names) !== undefined;
 }
 
+function hasCanonicalProfileValue(env: NodeJS.ProcessEnv): boolean {
+  return (
+    env.AI_API_KEY_BASE64 !== undefined ||
+    readNonBlank(env, 'AI_API_KEY') !== undefined ||
+    readNonBlank(env, 'AI_BASE_URL') !== undefined ||
+    readNonBlank(env, 'AI_MODEL') !== undefined
+  );
+}
+
 function parseAIProvider(value: string): AIProviderKind {
   const normalized = value.trim().toLowerCase();
   if (
@@ -131,25 +144,24 @@ function parseAIProvider(value: string): AIProviderKind {
 
 function inferAIProvider(env: NodeJS.ProcessEnv): AIProviderKind {
   const anthropicAliases = [
-    ...PROVIDER_ALIASES.anthropic.apiKey,
-    ...PROVIDER_ALIASES.anthropic.baseUrl,
-    ...PROVIDER_ALIASES.anthropic.model,
+    ...PROVIDER_PROFILES.anthropic.apiKey,
+    ...PROVIDER_PROFILES.anthropic.baseUrl,
+    ...PROVIDER_PROFILES.anthropic.model,
   ];
   const geminiAliases = [
-    ...PROVIDER_ALIASES.gemini.apiKey,
-    ...PROVIDER_ALIASES.gemini.baseUrl,
-    ...PROVIDER_ALIASES.gemini.model,
+    ...PROVIDER_PROFILES.gemini.apiKey,
+    ...PROVIDER_PROFILES.gemini.baseUrl,
+    ...PROVIDER_PROFILES.gemini.model,
   ];
   const openAIAliases = [
-    'OPENAI_API_KEY',
-    'OPENAI_BASE_URL',
-    'OPENAI_MODEL',
+    ...PROVIDER_PROFILES['openai-compatible'].apiKey,
+    ...PROVIDER_PROFILES['openai-compatible'].baseUrl,
+    ...PROVIDER_PROFILES['openai-compatible'].model,
   ];
   const legacyFreeLlmApiAliases = [
-    'FREELLMAPI_API_KEY',
-    'FREELLMAPI_UNIVERSAL_KEY',
-    'FREELLMAPI_BASE_URL',
-    'FREELLMAPI_MODEL',
+    ...LEGACY_FREELLMAPI_PROFILE.apiKey,
+    ...LEGACY_FREELLMAPI_PROFILE.baseUrl,
+    ...LEGACY_FREELLMAPI_PROFILE.model,
   ];
 
   if (hasAnyAlias(env, anthropicAliases)) {
@@ -199,14 +211,14 @@ export function decodeAIApiKeyBase64(encodedValue: string): string {
 
 function resolveAIApiKey(
   env: NodeJS.ProcessEnv,
-  provider: AIProviderKind
+  profile: ProviderProfile
 ): string {
-  const encodedKey = readNonBlank(env, 'AI_API_KEY_BASE64');
+  const encodedKey = env.AI_API_KEY_BASE64;
   if (encodedKey !== undefined) {
-    const decodedKey = decodeAIApiKeyBase64(encodedKey);
-    if (decodedKey.trim().length > 0) {
-      return decodedKey;
-    }
+    // An explicitly configured encoded key is authoritative, even when it
+    // decodes to an empty value. This avoids silently falling back to a
+    // different credential than the one the operator selected.
+    return decodeAIApiKeyBase64(encodedKey);
   }
 
   const canonicalKey = readNonBlank(env, 'AI_API_KEY');
@@ -214,7 +226,50 @@ function resolveAIApiKey(
     return canonicalKey;
   }
 
-  return firstNonBlank(env, PROVIDER_ALIASES[provider].apiKey) ?? '';
+  return firstNonBlank(env, profile.apiKey) ?? '';
+}
+
+function resolveProviderProfile(
+  env: NodeJS.ProcessEnv,
+  provider: AIProviderKind
+): ProviderProfile {
+  if (provider !== 'openai-compatible') {
+    return PROVIDER_PROFILES[provider];
+  }
+
+  const openAIProfile = PROVIDER_PROFILES['openai-compatible'];
+  const openAIAliases = [
+    ...openAIProfile.apiKey,
+    ...openAIProfile.baseUrl,
+    ...openAIProfile.model,
+  ];
+
+  // OpenAI-compatible aliases take precedence when both profiles are
+  // present. The unused legacy profile is ignored in full rather than mixed
+  // with standard OpenAI-compatible values.
+  if (hasAnyAlias(env, openAIAliases)) {
+    return openAIProfile;
+  }
+
+  const hasLegacyAliases = hasAnyAlias(env, [
+    ...LEGACY_FREELLMAPI_PROFILE.apiKey,
+    ...LEGACY_FREELLMAPI_PROFILE.baseUrl,
+    ...LEGACY_FREELLMAPI_PROFILE.model,
+  ]);
+  if (!hasLegacyAliases) {
+    return openAIProfile;
+  }
+
+  // Canonical values and the legacy profile describe different credential
+  // scopes. Combining them can send a legacy key to a public endpoint (or a
+  // canonical key to the legacy local service), so fail closed instead.
+  if (hasCanonicalProfileValue(env)) {
+    throw new Error(
+      'Legacy FREELLMAPI_* aliases cannot be combined with canonical AI_API_KEY, AI_API_KEY_BASE64, AI_BASE_URL, or AI_MODEL values. Remove the stale values and configure one profile.'
+    );
+  }
+
+  return LEGACY_FREELLMAPI_PROFILE;
 }
 
 /**
@@ -226,19 +281,18 @@ export function resolveAIConfig(env: NodeJS.ProcessEnv): AIConfig {
   const provider = explicitProvider
     ? parseAIProvider(explicitProvider)
     : inferAIProvider(env);
+  const profile = resolveProviderProfile(env, provider);
 
   const rawBaseUrl =
-    firstNonBlank(env, [
-      'AI_BASE_URL',
-      ...PROVIDER_ALIASES[provider].baseUrl,
-    ]) ?? PROVIDER_DEFAULTS[provider].baseUrl;
+    firstNonBlank(env, ['AI_BASE_URL', ...profile.baseUrl]) ??
+    profile.defaults.baseUrl;
   const model =
-    firstNonBlank(env, ['AI_MODEL', ...PROVIDER_ALIASES[provider].model]) ??
-    PROVIDER_DEFAULTS[provider].model;
+    firstNonBlank(env, ['AI_MODEL', ...profile.model]) ??
+    profile.defaults.model;
 
   return {
     provider,
-    apiKey: resolveAIApiKey(env, provider),
+    apiKey: resolveAIApiKey(env, profile),
     baseUrl: normalizeAiBaseUrl(rawBaseUrl),
     model,
   };

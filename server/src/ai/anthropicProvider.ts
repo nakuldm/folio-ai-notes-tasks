@@ -3,14 +3,16 @@ import {
   assertApiKeyConfigured,
   isApiKeyConfigured,
   normalizeApiKey,
-  redactApiKey,
+  safeProviderErrorDetail,
 } from './apiKey.js';
 import { normalizeAiBaseUrl } from './baseUrl.js';
 import {
   type AICompletionOptions,
   type AIProvider,
   AIProviderError,
+  truncatedResponseError,
 } from './provider.js';
+import { readSseEvents } from './sse.js';
 
 export interface AnthropicProviderConfig {
   apiKey: string;
@@ -30,9 +32,17 @@ interface AnthropicPayload {
   messages: AnthropicMessage[];
   stream: boolean;
   system?: string;
+  thinking?: {
+    type: 'disabled';
+  };
+  output_config?: {
+    effort: 'low';
+  };
 }
 
 interface AnthropicResponse {
+  error?: unknown;
+  stop_reason?: string | null;
   content?: Array<{
     type?: string;
     text?: string;
@@ -41,57 +51,15 @@ interface AnthropicResponse {
 
 interface AnthropicStreamEvent {
   type?: string;
+  error?: unknown;
+  message?: {
+    stop_reason?: string | null;
+  };
   delta?: {
     type?: string;
     text?: string;
+    stop_reason?: string | null;
   };
-}
-
-async function* readSseData(response: Response): AsyncGenerator<string> {
-  if (!response.body) {
-    throw new AIProviderError(
-      'INVALID_RESPONSE',
-      'AI provider did not return a readable stream.',
-      502
-    );
-  }
-
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = '';
-
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) {
-        buffer += decoder.decode();
-        break;
-      }
-
-      buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split(/\r?\n/);
-      buffer = lines.pop() ?? '';
-
-      for (const rawLine of lines) {
-        const line = rawLine.trim();
-        if (!line.startsWith('data:')) continue;
-        const payload = line.slice('data:'.length).trim();
-        if (payload) {
-          yield payload;
-        }
-      }
-    }
-
-    const finalLine = buffer.trim();
-    if (finalLine.startsWith('data:')) {
-      const payload = finalLine.slice('data:'.length).trim();
-      if (payload) {
-        yield payload;
-      }
-    }
-  } finally {
-    reader.releaseLock();
-  }
 }
 
 export class AnthropicProvider implements AIProvider {
@@ -120,7 +88,7 @@ export class AnthropicProvider implements AIProvider {
     return {
       'Content-Type': 'application/json',
       'x-api-key': this.apiKey,
-      'anthropic-version': '2023-06-01',
+      'anthropic-version': '2026-10-21',
       ...(includeStreamAccept ? { Accept: 'text/event-stream' } : {}),
     };
   }
@@ -142,13 +110,21 @@ export class AnthropicProvider implements AIProvider {
 
     const payload: AnthropicPayload = {
       model: this.model,
-      max_tokens: options.maxTokens ?? (stream ? 1500 : 512),
+      max_tokens: options.maxTokens ?? (stream ? 4096 : 2048),
       messages,
       stream,
     };
 
     if (systemText) {
       payload.system = systemText;
+    }
+
+    // Claude Haiku 5.5 supports disabling adaptive thinking at low effort.
+    // Keep these controls model-specific so custom Anthropic models that do
+    // not accept them can still be used.
+    if (this.model.toLowerCase().startsWith('claude-haiku-5-5')) {
+      payload.thinking = { type: 'disabled' };
+      payload.output_config = { effort: 'low' };
     }
 
     return payload;
@@ -171,19 +147,13 @@ export class AnthropicProvider implements AIProvider {
       );
     }
 
-    let detail = bodyText.slice(0, 240).trim();
+    let detail = '';
     try {
-      const parsed = JSON.parse(bodyText) as {
-        detail?: string;
-        message?: string;
-        error?: { message?: string };
-      };
-      detail = parsed.error?.message || parsed.detail || parsed.message || detail;
+      const parsed = JSON.parse(bodyText) as unknown;
+      detail = safeProviderErrorDetail(parsed, this.apiKey);
     } catch {
-      // Keep the bounded plain-text response detail.
+      detail = safeProviderErrorDetail(bodyText, this.apiKey);
     }
-
-    detail = redactApiKey(detail, this.apiKey);
     return new AIProviderError(
       'API_ERROR',
       `AI provider request failed (${status})${detail ? `: ${detail}` : '.'}`,
@@ -208,6 +178,7 @@ export class AnthropicProvider implements AIProvider {
         headers: this.buildHeaders(),
         body: JSON.stringify(this.buildPayload(options, false)),
         signal: controller.signal,
+        redirect: 'error',
       });
 
       if (!response.ok) {
@@ -224,6 +195,19 @@ export class AnthropicProvider implements AIProvider {
           'AI provider returned malformed JSON.',
           502
         );
+      }
+
+      if (data.error !== undefined) {
+        const detail = safeProviderErrorDetail(data.error, this.apiKey);
+        throw new AIProviderError(
+          'API_ERROR',
+          `AI provider request failed${detail ? `: ${detail}` : '.'}`,
+          502
+        );
+      }
+
+      if (data.stop_reason === 'max_tokens') {
+        throw truncatedResponseError();
       }
 
       const content = (data.content ?? [])
@@ -273,6 +257,7 @@ export class AnthropicProvider implements AIProvider {
         headers: this.buildHeaders(true),
         body: JSON.stringify(this.buildPayload(options, true)),
         signal: controller.signal,
+        redirect: 'error',
       });
 
       if (!response.ok) {
@@ -280,20 +265,51 @@ export class AnthropicProvider implements AIProvider {
         throw this.mapHttpError(response.status, bodyText);
       }
 
-      for await (const eventData of readSseData(response)) {
+      for await (const event of readSseEvents(response)) {
+        if (event.event === 'error') {
+          const detail = safeProviderErrorDetail(event.data, this.apiKey);
+          throw new AIProviderError(
+            'API_ERROR',
+            `AI provider stream failed${detail ? `: ${detail}` : '.'}`,
+            502
+          );
+        }
+
+        let parsed: AnthropicStreamEvent;
         try {
-          const parsed = JSON.parse(eventData) as AnthropicStreamEvent;
-          if (parsed.type !== 'content_block_delta') {
-            continue;
-          }
-          if (parsed.delta?.type !== 'text_delta') {
-            continue;
-          }
-          if (typeof parsed.delta.text === 'string' && parsed.delta.text) {
-            yield parsed.delta.text;
-          }
+          parsed = JSON.parse(event.data) as AnthropicStreamEvent;
         } catch {
           // Ignore malformed SSE keep-alive chunks.
+          continue;
+        }
+
+        if (parsed.type === 'error') {
+          const detail = safeProviderErrorDetail(
+            parsed.error ?? event.data,
+            this.apiKey
+          );
+          throw new AIProviderError(
+            'API_ERROR',
+            `AI provider stream failed${detail ? `: ${detail}` : '.'}`,
+            502
+          );
+        }
+
+        if (
+          parsed.delta?.stop_reason === 'max_tokens' ||
+          parsed.message?.stop_reason === 'max_tokens'
+        ) {
+          throw truncatedResponseError();
+        }
+
+        if (parsed.type !== 'content_block_delta') {
+          continue;
+        }
+        if (parsed.delta?.type !== 'text_delta') {
+          continue;
+        }
+        if (typeof parsed.delta.text === 'string' && parsed.delta.text) {
+          yield parsed.delta.text;
         }
       }
     } catch (error) {
@@ -333,7 +349,7 @@ export class AnthropicProvider implements AIProvider {
     try {
       await this.complete({
         messages: [{ role: 'user', content: 'Reply with OK.' }],
-        maxTokens: 8,
+        maxTokens: 512,
       });
       return {
         ...base,

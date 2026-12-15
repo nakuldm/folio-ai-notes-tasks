@@ -1,4 +1,3 @@
-import cors from 'cors';
 import type Database from 'better-sqlite3';
 import express, { type Express } from 'express';
 import fs from 'node:fs';
@@ -20,6 +19,7 @@ export interface CreateAppOptions {
   db: Database.Database;
   aiProvider: AIProvider;
   serveStaticClient?: boolean;
+  serverPort?: number;
 }
 
 export function createApp(options: CreateAppOptions): Express {
@@ -28,7 +28,27 @@ export function createApp(options: CreateAppOptions): Express {
   const tasksRepo = new TasksRepository(options.db);
   const prefsRepo = new PreferencesRepository(options.db);
 
-  app.use(cors());
+  // The client uses same-origin requests (or the Vite development proxy), so
+  // the local API intentionally does not opt into cross-origin browser access.
+  // Reject untrusted browser origins as defense in depth against localhost
+  // CSRF requests from unrelated web pages.
+  const serverPort = options.serverPort ?? 3002;
+  const allowedOrigins = new Set([
+    'http://localhost:5173',
+    'http://127.0.0.1:5173',
+    'http://[::1]:5173',
+    `http://localhost:${serverPort}`,
+    `http://127.0.0.1:${serverPort}`,
+    `http://[::1]:${serverPort}`,
+  ]);
+  app.use((req, res, next) => {
+    const origin = req.get('origin');
+    if (origin && !allowedOrigins.has(origin)) {
+      res.status(403).json({ error: 'Origin is not allowed.' });
+      return;
+    }
+    next();
+  });
   app.use(express.json({ limit: '2mb' }));
 
   app.get('/api/health', (_req, res) => {

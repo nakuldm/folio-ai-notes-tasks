@@ -15,10 +15,11 @@ const app = createApp({
   db,
   aiProvider,
   serveStaticClient: config.nodeEnv === 'production',
+  serverPort: config.port,
 });
 
-const server = app.listen(config.port, () => {
-  console.log(`Folio server running at http://localhost:${config.port}`);
+const server = app.listen(config.port, '127.0.0.1', () => {
+  console.log(`Folio server running at http://127.0.0.1:${config.port}`);
   console.log(`SQLite database: ${config.databasePath}`);
   console.log(
     `${aiProvider.name} (${config.aiModel} @ ${config.aiBaseUrl}): ${
