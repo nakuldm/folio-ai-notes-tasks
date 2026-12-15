@@ -1,7 +1,7 @@
 import request from 'supertest';
 import { describe, expect, it } from 'vitest';
 import type { AIStatusResponse } from '../../shared/types.js';
-import { FreeLlmApiProvider } from '../src/ai/freeLlmApiProvider.js';
+import { OpenAiCompatibleProvider } from '../src/ai/openAiCompatibleProvider.js';
 import {
   type AICompletionOptions,
   type AIProvider,
@@ -11,9 +11,9 @@ import { createApp } from '../src/app.js';
 import { createDatabase } from '../src/db/database.js';
 
 class MockAiProvider implements AIProvider {
-  readonly name = 'Mock FreeLLMAPI';
-  readonly model = 'auto:fast';
-  readonly baseUrl = 'http://localhost:3001/v1';
+  readonly name = 'Mock AI provider';
+  readonly model = 'mock-model';
+  readonly baseUrl = 'https://api.example.test/v1';
 
   constructor(
     private readonly handler: (opts: AICompletionOptions) => Promise<string>
@@ -152,12 +152,12 @@ describe('Folio Backend API', () => {
     db.close();
   });
 
-  it('returns clear 503 error when FREELLMAPI_API_KEY is missing (never fakes AI)', async () => {
+  it('returns a clear 503 error when AI_API_KEY is missing (never fakes AI)', async () => {
     const db = createDatabase(':memory:');
-    const unconfiguredProvider = new FreeLlmApiProvider({
+    const unconfiguredProvider = new OpenAiCompatibleProvider({
       apiKey: '',
-      baseUrl: 'http://localhost:3001/v1',
-      model: 'auto:fast',
+      baseUrl: 'https://api.example.test/v1',
+      model: 'test-model',
     });
     const app = createApp({ db, aiProvider: unconfiguredProvider });
 
@@ -170,7 +170,30 @@ describe('Folio Backend API', () => {
       .expect(503);
 
     expect(res.body.code).toBe('MISSING_API_KEY');
-    expect(res.body.error).toContain('FREELLMAPI_API_KEY');
+    expect(res.body.error).toContain('AI_API_KEY');
+    db.close();
+  });
+
+  it('reports provider-neutral AI status without exposing configuration', async () => {
+    const db = createDatabase(':memory:');
+    const unconfiguredProvider = new OpenAiCompatibleProvider({
+      apiKey: '',
+      baseUrl: 'https://api.example.test/v1',
+      model: 'test-model',
+    });
+    const app = createApp({ db, aiProvider: unconfiguredProvider });
+
+    const res = await request(app).get('/api/ai/status').expect(200);
+
+    expect(res.body).toMatchObject({
+      configured: false,
+      connected: false,
+      provider: 'OpenAI-compatible',
+      model: 'test-model',
+      baseUrl: 'https://api.example.test/v1',
+    });
+    expect(res.body.error).toContain('AI_API_KEY');
+    expect(JSON.stringify(res.body)).not.toContain('apiKey');
     db.close();
   });
 

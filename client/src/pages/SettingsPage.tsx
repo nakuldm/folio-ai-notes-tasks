@@ -27,7 +27,7 @@ export function SettingsPage() {
         pushToast(
           status.connected
             ? `Connected to ${status.provider} (${status.model}, ${status.latencyMs}ms).`
-            : status.error || 'Could not verify FreeLLMAPI connection.',
+            : status.error || 'Could not verify the AI endpoint connection.',
           status.connected ? 'success' : 'error'
         );
       }
@@ -62,10 +62,10 @@ export function SettingsPage() {
         <div className="flex items-center justify-between gap-4">
           <div>
             <h2 className="text-sm font-semibold text-neutral-900 dark:text-neutral-100">
-              FreeLLMAPI Connection
+              AI Connection
             </h2>
             <p className="text-xs text-neutral-400 mt-0.5">
-              Configured server-side via <code>FREELLMAPI_API_KEY</code>.
+              Configured server-side via <code>AI_API_KEY</code> or a supported provider alias.
             </p>
           </div>
           <button
@@ -97,11 +97,12 @@ export function SettingsPage() {
                 {aiStatus.connected
                   ? `Live connection verified (${aiStatus.latencyMs}ms)`
                   : aiStatus.configured
-                    ? 'Universal key detected (click Test Connection to verify live)'
-                    : 'Universal key not configured'}
+                    ? 'API key detected (click Test Connection to verify live)'
+                    : 'API key not configured'}
               </span>
             </div>
             <div className="text-neutral-500 dark:text-neutral-400 space-y-0.5 pl-6">
+              <div>Provider: {aiStatus.provider}</div>
               <div>Model: {aiStatus.model}</div>
               <div>Endpoint: {aiStatus.baseUrl}</div>
               {aiStatus.error && (

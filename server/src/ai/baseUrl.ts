@@ -25,11 +25,11 @@ function isLoopbackHostname(hostname: string): boolean {
 export function normalizeAiBaseUrl(rawValue: string): string {
   const value = rawValue.trim();
   if (!value) {
-    throw new Error('FREELLMAPI_BASE_URL is required.');
+    throw new Error('AI_BASE_URL is required.');
   }
   if (value.includes('?') || value.includes('#')) {
     throw new Error(
-      'FREELLMAPI_BASE_URL must not contain query parameters or fragments.'
+      'AI_BASE_URL must not contain query parameters or fragments.'
     );
   }
 
@@ -37,23 +37,23 @@ export function normalizeAiBaseUrl(rawValue: string): string {
   try {
     parsed = new URL(value);
   } catch {
-    throw new Error('FREELLMAPI_BASE_URL must be a valid absolute URL.');
+    throw new Error('AI_BASE_URL must be a valid absolute URL.');
   }
 
   if (!HTTP_PROTOCOLS.has(parsed.protocol)) {
-    throw new Error('FREELLMAPI_BASE_URL must use http:// or https://.');
+    throw new Error('AI_BASE_URL must use http:// or https://.');
   }
   if (parsed.username || parsed.password) {
-    throw new Error('FREELLMAPI_BASE_URL must not contain embedded credentials.');
+    throw new Error('AI_BASE_URL must not contain embedded credentials.');
   }
   if (parsed.search || parsed.hash) {
     throw new Error(
-      'FREELLMAPI_BASE_URL must not contain query parameters or fragments.'
+      'AI_BASE_URL must not contain query parameters or fragments.'
     );
   }
   if (parsed.protocol === 'http:' && !isLoopbackHostname(parsed.hostname)) {
     throw new Error(
-      'FREELLMAPI_BASE_URL must use https:// for non-loopback hosts.'
+      'AI_BASE_URL must use https:// for non-loopback hosts.'
     );
   }
 

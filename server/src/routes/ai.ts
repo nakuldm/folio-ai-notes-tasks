@@ -60,7 +60,7 @@ export function createAiRouter(
         baseUrl: provider.baseUrl,
         error: provider.isConfigured()
           ? undefined
-          : 'FREELLMAPI_API_KEY is not configured in .env.',
+          : 'AI_API_KEY is not configured. Set AI_API_KEY or a supported provider alias, then restart the server.',
       });
       return;
     }

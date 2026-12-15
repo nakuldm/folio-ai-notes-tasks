@@ -1,8 +1,8 @@
 {
   "name": "folio-ai-notes-tasks",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "private": true,
-  "description": "Apple-inspired AI-powered notes and task management application powered by FreeLLMAPI",
+  "description": "Apple-inspired AI-powered notes and task management with OpenAI-compatible, Anthropic, and Gemini support",
   "scripts": {
     "install:all": "npm install && npm --prefix server install && npm --prefix client install",
     "dev": "concurrently -n API,WEB -c magenta,cyan \"npm --prefix server run dev\" \"npm --prefix client run dev\"",

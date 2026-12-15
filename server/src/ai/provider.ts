@@ -44,7 +44,7 @@ export interface AIProvider {
 
 /**
  * Strips any <think>...</think> reasoning blocks that reasoning-capable
- * models (such as MiniMax M3.1) may prepend to their response.
+ * models may prepend to their response.
  */
 export function stripReasoningTags(text: string): string {
   return text.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
